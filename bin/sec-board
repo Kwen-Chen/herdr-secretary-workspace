@@ -1,0 +1,299 @@
+#!/usr/bin/env python3
+"""Atomic CLI for the Herdr Secretary workflow/agent board (~/.local/state/herdr-secretary/board.json)."""
+
+import argparse
+import datetime
+import json
+import os
+import sys
+import tempfile
+from pathlib import Path
+
+BOARD_DIR = Path.home() / ".local" / "state" / "herdr-secretary"
+BOARD_PATH = BOARD_DIR / "board.json"
+MAX_EVENTS = 80
+
+
+def now_iso() -> str:
+    return datetime.datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def load_board() -> dict:
+    if not BOARD_PATH.exists():
+        return {"version": 1, "updated_at": now_iso(), "workflows": [], "events": []}
+    try:
+        data = json.loads(BOARD_PATH.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError("board root must be an object")
+        data.setdefault("version", 1)
+        data.setdefault("workflows", [])
+        data.setdefault("events", [])
+        return data
+    except Exception as exc:
+        sys.stderr.write(f"error reading {BOARD_PATH}: {exc}\n")
+        sys.exit(1)
+
+
+def save_board(data: dict) -> None:
+    BOARD_DIR.mkdir(parents=True, exist_ok=True)
+    data["updated_at"] = now_iso()
+    data["events"] = data.get("events", [])[:MAX_EVENTS]
+    payload = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
+    fd, tmp_name = tempfile.mkstemp(prefix=".board.", suffix=".tmp", dir=str(BOARD_DIR))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(payload)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_name, BOARD_PATH)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def push_event(data: dict, text: str, wf_id: str = None, agent: str = None, level: str = "info") -> None:
+    ev = {
+        "at": now_iso(),
+        "wf_id": wf_id,
+        "agent": agent,
+        "level": level,
+        "text": text,
+    }
+    data.setdefault("events", []).insert(0, ev)
+
+
+def find_wf(data: dict, wf_id: str):
+    for wf in data.get("workflows", []):
+        if wf.get("id") == wf_id:
+            return wf
+    return None
+
+
+def cmd_show(args) -> None:
+    data = load_board()
+    if args.table:
+        wfs = data.get("workflows", [])
+        if not args.all:
+            wfs = [w for w in wfs if not w.get("archived")]
+        if not wfs:
+            print("(no active workflows)")
+            return
+        for wf in wfs:
+            tag = " [archived]" if wf.get("archived") else ""
+            print(f"- {wf['id']} ({wf.get('status','running')}, {wf.get('kind','task')}){tag}: {wf.get('title','')}")
+            for st in wf.get("steps", []):
+                dep = f" <- {','.join(st['depends'])}" if st.get("depends") else ""
+                print(f"    [S{st.get('stage',1)}] {st['id']} ({st.get('status','pending')}) {st.get('agent') or '-'}: {st.get('title','')}{dep}")
+        return
+    print(json.dumps(data, ensure_ascii=False, indent=2))
+
+
+def cmd_upsert_wf(args) -> None:
+    data = load_board()
+    wf = find_wf(data, args.id)
+    ts = now_iso()
+    created = wf is None
+    if wf is None:
+        wf = {
+            "id": args.id,
+            "title": args.title or args.id,
+            "kind": args.kind or "task",
+            "summary": args.summary or "",
+            "status": args.status or "running",
+            "created_at": ts,
+            "updated_at": ts,
+            "result": args.result,
+            "archived": False,
+            "steps": [],
+        }
+        data["workflows"].insert(0, wf)
+    else:
+        if args.title is not None:
+            wf["title"] = args.title
+        if args.kind is not None:
+            wf["kind"] = args.kind
+        if args.summary is not None:
+            wf["summary"] = args.summary
+        if args.status is not None:
+            wf["status"] = args.status
+        if args.result is not None:
+            wf["result"] = args.result
+        if args.unarchive:
+            wf["archived"] = False
+        wf["updated_at"] = ts
+
+    if not args.quiet:
+        action = "创建 Workflow" if created else "更新 Workflow"
+        push_event(data, f"{action}：{wf['title']}", wf_id=wf["id"], level="info")
+    save_board(data)
+    print(json.dumps({"ok": True, "workflow": wf["id"]}, ensure_ascii=False))
+
+
+def cmd_set_step(args) -> None:
+    data = load_board()
+    wf = find_wf(data, args.wf)
+    if wf is None:
+        sys.stderr.write(f"workflow not found: {args.wf}\n")
+        sys.exit(2)
+    ts = now_iso()
+    step = next((s for s in wf.get("steps", []) if s.get("id") == args.step), None)
+    created = step is None
+    depends = [d.strip() for d in args.depends.split(",") if d.strip()] if args.depends is not None else None
+
+    if step is None:
+        step = {
+            "id": args.step,
+            "stage": args.stage if args.stage is not None else 1,
+            "title": args.title or args.step,
+            "agent": args.agent,
+            "space": args.space,
+            "status": args.status or "running",
+            "depends": depends or [],
+            "note": args.note or "",
+            "artifact": args.artifact,
+            "updated_at": ts,
+        }
+        wf.setdefault("steps", []).append(step)
+    else:
+        if args.stage is not None:
+            step["stage"] = args.stage
+        if args.title is not None:
+            step["title"] = args.title
+        if args.agent is not None:
+            step["agent"] = args.agent or None
+        if args.space is not None:
+            step["space"] = args.space or None
+        if args.status is not None:
+            step["status"] = args.status
+        if depends is not None:
+            step["depends"] = depends
+        if args.note is not None:
+            step["note"] = args.note
+        if args.artifact is not None:
+            step["artifact"] = args.artifact or None
+        step["updated_at"] = ts
+
+    wf["updated_at"] = ts
+    if not args.quiet:
+        lv = "done" if step["status"] == "done" else ("error" if step["status"] in ("error", "blocked") else "info")
+        verb = "登记节点" if created else f"节点状态 → {step['status']}"
+        msg = f"{wf['title']} · {step['title']}：{verb}"
+        if args.note and not created:
+            msg += f"（{args.note}）"
+        push_event(data, msg, wf_id=wf["id"], agent=step.get("agent"), level=lv)
+    save_board(data)
+    print(json.dumps({"ok": True, "workflow": wf["id"], "step": step["id"]}, ensure_ascii=False))
+
+
+def cmd_done_wf(args) -> None:
+    data = load_board()
+    wf = find_wf(data, args.id)
+    if wf is None:
+        sys.stderr.write(f"workflow not found: {args.id}\n")
+        sys.exit(2)
+    ts = now_iso()
+    wf["status"] = "done"
+    if args.result is not None:
+        wf["result"] = args.result
+    wf["updated_at"] = ts
+    push_event(data, f"Workflow 已完成：{wf['title']}" + (f"（{args.result}）" if args.result else ""), wf_id=wf["id"], level="done")
+    save_board(data)
+    print(json.dumps({"ok": True, "workflow": wf["id"], "status": "done"}, ensure_ascii=False))
+
+
+def cmd_archive_wf(args) -> None:
+    data = load_board()
+    wf = find_wf(data, args.id)
+    if wf is None:
+        sys.stderr.write(f"workflow not found: {args.id}\n")
+        sys.exit(2)
+    wf["archived"] = not args.unarchive
+    wf["updated_at"] = now_iso()
+    verb = "恢复" if args.unarchive else "归档"
+    push_event(data, f"{verb} Workflow：{wf['title']}", wf_id=wf["id"], level="info")
+    save_board(data)
+    print(json.dumps({"ok": True, "workflow": wf["id"], "archived": wf["archived"]}, ensure_ascii=False))
+
+
+def cmd_rm_wf(args) -> None:
+    data = load_board()
+    before = len(data.get("workflows", []))
+    data["workflows"] = [w for w in data.get("workflows", []) if w.get("id") != args.id]
+    if len(data["workflows"]) == before:
+        sys.stderr.write(f"workflow not found: {args.id}\n")
+        sys.exit(2)
+    save_board(data)
+    print(json.dumps({"ok": True, "removed": args.id}, ensure_ascii=False))
+
+
+def cmd_event(args) -> None:
+    data = load_board()
+    push_event(data, args.message, wf_id=args.wf, agent=args.agent, level=args.level)
+    save_board(data)
+    print(json.dumps({"ok": True}, ensure_ascii=False))
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(prog="sec-board", description="Manage Herdr Secretary visual board")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_show = sub.add_parser("show", help="Show board JSON or summary table")
+    p_show.add_argument("--table", action="store_true")
+    p_show.add_argument("--all", action="store_true")
+    p_show.set_defaults(func=cmd_show)
+
+    p_up = sub.add_parser("upsert-wf", help="Create or update a workflow")
+    p_up.add_argument("--id", required=True)
+    p_up.add_argument("--title")
+    p_up.add_argument("--kind", choices=["parallel", "pipeline", "monitor", "task"])
+    p_up.add_argument("--summary")
+    p_up.add_argument("--status", choices=["pending", "running", "blocked", "done", "error"])
+    p_up.add_argument("--result")
+    p_up.add_argument("--unarchive", action="store_true")
+    p_up.add_argument("--quiet", action="store_true")
+    p_up.set_defaults(func=cmd_upsert_wf)
+
+    p_st = sub.add_parser("set-step", help="Create or update a workflow step/node")
+    p_st.add_argument("--wf", required=True)
+    p_st.add_argument("--step", required=True)
+    p_st.add_argument("--title")
+    p_st.add_argument("--stage", type=int)
+    p_st.add_argument("--agent")
+    p_st.add_argument("--space")
+    p_st.add_argument("--status", choices=["pending", "running", "blocked", "done", "error"])
+    p_st.add_argument("--depends", help="Comma-separated upstream step IDs")
+    p_st.add_argument("--note")
+    p_st.add_argument("--artifact")
+    p_st.add_argument("--quiet", action="store_true")
+    p_st.set_defaults(func=cmd_set_step)
+
+    p_done = sub.add_parser("done-wf", help="Mark a workflow done")
+    p_done.add_argument("--id", required=True)
+    p_done.add_argument("--result")
+    p_done.set_defaults(func=cmd_done_wf)
+
+    p_arch = sub.add_parser("archive-wf", help="Archive or unarchive a workflow")
+    p_arch.add_argument("--id", required=True)
+    p_arch.add_argument("--unarchive", action="store_true")
+    p_arch.set_defaults(func=cmd_archive_wf)
+
+    p_rm = sub.add_parser("rm-wf", help="Remove a workflow")
+    p_rm.add_argument("--id", required=True)
+    p_rm.set_defaults(func=cmd_rm_wf)
+
+    p_ev = sub.add_parser("event", help="Append a timeline event")
+    p_ev.add_argument("--wf")
+    p_ev.add_argument("--agent")
+    p_ev.add_argument("--level", choices=["info", "done", "warn", "error"], default="info")
+    p_ev.add_argument("message")
+    p_ev.set_defaults(func=cmd_event)
+
+    args = parser.parse_args()
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()

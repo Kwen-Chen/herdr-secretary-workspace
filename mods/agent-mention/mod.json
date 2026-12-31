@@ -1,0 +1,19 @@
+{
+  "place": "none",
+  "title": "Mention Agent",
+  "overlay": {
+    "kind": "dialog",
+    "width": 480,
+    "height": 400
+  },
+  "palette": [
+    {
+      "title": "Mention Agent (Insert Agent ID)",
+      "command": "mod.open",
+      "args": {
+        "name": "agent-mention"
+      },
+      "words": "agent mention id hc send hash #"
+    }
+  ]
+}

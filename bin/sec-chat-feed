@@ -1,0 +1,347 @@
+#!/usr/bin/env python3
+"""Read the latest Herdr Secretary agy conversation transcript as compact structured JSON for secretary-chat."""
+
+import datetime
+import json
+import os
+import re
+import sqlite3
+import subprocess
+import sys
+from pathlib import Path
+
+AGY_DIR = Path.home() / ".gemini" / "antigravity-cli"
+DB_PATH = AGY_DIR / "conversation_summaries.db"
+BRAIN_DIR = AGY_DIR / "brain"
+PRESENCE_DIR = AGY_DIR / "presence"
+
+USER_REQ_RE = re.compile(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.S)
+HC_TAG_RE = re.compile(r'^<hc\s+from="([^"]+)"(?:\s+[^>]*)?>\s*(.*?)\s*</hc>$', re.S)
+AGENT_ADDR_RE = re.compile(r"\b(?:[a-z][a-z0-9_-]{1,15}/t\d+|t\d+)\b")
+
+TOOL_LABELS = {
+    "run_command": "执行命令",
+    "read_file": "读取文件",
+    "edit_file": "编辑文件",
+    "write_file": "写入文件",
+    "search_web": "网页搜索",
+    "update_steps": "更新步骤",
+    "invoke_subagent": "启动子任务",
+    "manage_task": "管理后台任务",
+    "schedule": "设置定时任务",
+}
+
+
+def find_active_cid_from_terminal(term_addr: str):
+    """Find the exact conversation_id currently locked by the running secretary agy process."""
+    try:
+        raw = subprocess.check_output(
+            ["hc", "get", term_addr, "--json"],
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=2,
+        )
+        info = json.loads(raw)
+        pid = (info.get("foreground") or {}).get("pid") or info.get("pid")
+        if not pid:
+            return None
+        lsof_out = subprocess.check_output(
+            ["lsof", "-n", "-P", "-Fn", "-p", str(pid)],
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=2,
+        )
+        locks = re.findall(r"/presence/([0-9a-f-]+)\.lock", lsof_out)
+        if locks:
+            # If multiple locks somehow appear, pick the newest lock file.
+            def lock_mtime(c):
+                lp = PRESENCE_DIR / f"{c}.lock"
+                try:
+                    return lp.stat().st_mtime
+                except OSError:
+                    return 0.0
+            locks.sort(key=lock_mtime, reverse=True)
+            return locks[0]
+    except Exception:
+        pass
+    return None
+
+
+def parse_iso_epoch(s: str) -> float:
+    if not s or s.startswith("0001-"):
+        return 0.0
+    try:
+        return datetime.datetime.fromisoformat(s.replace("Z", "+00:00").replace(" ", "T")).timestamp()
+    except Exception:
+        return 0.0
+
+
+def find_secretary_conv(term_addr: str = "secretary"):
+    active_cid = find_active_cid_from_terminal(term_addr)
+    if not DB_PATH.exists():
+        return active_cid, ""
+    try:
+        conn = sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True)
+        cur = conn.cursor()
+        if active_cid:
+            row = cur.execute(
+                "SELECT title FROM conversation_summaries WHERE conversation_id = ? LIMIT 1",
+                (active_cid,),
+            ).fetchone()
+            conn.close()
+            return active_cid, (row[0] or "") if row else ""
+
+        rows = cur.execute(
+            """
+            SELECT conversation_id, title, last_modified_time
+            FROM conversation_summaries
+            WHERE workspace_uris LIKE '%herdr-secretary%'
+              AND app_data_dir = 'antigravity-cli'
+            """
+        ).fetchall()
+        conn.close()
+        if rows:
+            def score(r):
+                cid, _title, lmt = r
+                t_db = parse_iso_epoch(lmt)
+                lp = PRESENCE_DIR / f"{cid}.lock"
+                try:
+                    t_lock = lp.stat().st_mtime
+                except OSError:
+                    t_lock = 0.0
+                return max(t_db, t_lock)
+            best = max(rows, key=score)
+            return best[0], best[1] or ""
+    except Exception:
+        if active_cid:
+            return active_cid, ""
+    return None, ""
+
+
+def fmt_hhmm(iso_str: str) -> str:
+    if not iso_str:
+        return ""
+    try:
+        import datetime
+        dt = datetime.datetime.fromisoformat(iso_str.replace("Z", "+00:00")).astimezone()
+        return dt.strftime("%H:%M")
+    except Exception:
+        m = re.search(r"T(\d{2}:\d{2})", iso_str)
+        return m.group(1) if m else ""
+
+
+def clean_arg(val):
+    if not isinstance(val, str):
+        return ""
+    val = val.strip()
+    if len(val) >= 2 and val[0] == '"' and val[-1] == '"':
+        try:
+            return json.loads(val)
+        except Exception:
+            return val[1:-1]
+    return val
+
+
+def summarize_tool(tc: dict) -> str:
+    name = tc.get("name", "tool")
+    args = tc.get("args") or {}
+    if isinstance(args, dict):
+        summary = clean_arg(args.get("toolSummary", ""))
+        if summary:
+            return summary
+        if name in ("read_file", "edit_file", "write_file"):
+            p = clean_arg(args.get("Path", ""))
+            if p:
+                return f"{TOOL_LABELS.get(name, name)} {os.path.basename(p)}"
+        if name == "run_command":
+            cmd = clean_arg(args.get("CommandLine", ""))
+            if cmd:
+                first = cmd.splitlines()[0].strip()
+                if len(first) > 48:
+                    first = first[:48] + "…"
+                return first
+    return TOOL_LABELS.get(name, name)
+
+
+def extract_user_text(raw: str) -> str:
+    m = USER_REQ_RE.search(raw or "")
+    text = m.group(1) if m else (raw or "")
+    # Strip trailing metadata/system blocks if present outside tags
+    text = re.sub(r"<ADDITIONAL_METADATA>.*?</ADDITIONAL_METADATA>", "", text, flags=re.S)
+    text = re.sub(r"<SYSTEM_MESSAGE>.*?</SYSTEM_MESSAGE>", "", text, flags=re.S)
+    return text.strip()
+
+
+def load_entries(cid: str):
+    logs_dir = BRAIN_DIR / cid / ".system_generated" / "logs"
+    full_path = logs_dir / "transcript_full.jsonl"
+    compact_path = logs_dir / "transcript.jsonl"
+    path = full_path if full_path.exists() else compact_path
+    if not path.exists():
+        return str(logs_dir), []
+    entries = []
+    with path.open("r", encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                entries.append(json.loads(line))
+            except Exception:
+                continue
+    return str(logs_dir), entries
+
+
+def build_messages(entries: list, limit: int = 36):
+    items = []
+    pending_tools = []
+    active_tasks = {}  # task_id -> label
+    last_tokens = None
+    turn_active = False
+
+    def flush_tools():
+        nonlocal pending_tools
+        if pending_tools:
+            items.append({
+                "id": f"tools-{pending_tools[0]['step']}-{pending_tools[-1]['step']}",
+                "kind": "tools",
+                "count": len(pending_tools),
+                "tools": [t["label"] for t in pending_tools],
+                "time": pending_tools[-1]["time"],
+            })
+            pending_tools = []
+
+    for d in entries:
+        step = d.get("step_index", 0)
+        typ = d.get("type", "")
+        src = d.get("source", "")
+        status = d.get("status", "")
+        hhmm = fmt_hhmm(d.get("created_at", ""))
+
+        if typ == "PLANNER_RESPONSE":
+            inp = d.get("input_tokens") or 0
+            cache = d.get("cache_read_tokens") or 0
+            if inp + cache > 0:
+                last_tokens = inp + cache
+
+        if typ == "SYSTEM_MESSAGE":
+            c = d.get("content") or ""
+            if "All your subagents and background tasks have been stopped" in c:
+                active_tasks.clear()
+            else:
+                for tid in list(active_tasks.keys()):
+                    if tid in c:
+                        active_tasks.pop(tid, None)
+                if "background task" in c.lower() or "finished" in c.lower() or "timeout" in c.lower():
+                    turn_active = True
+            continue
+
+        if typ == "USER_INPUT" and src == "USER_EXPLICIT":
+            flush_tools()
+            text = extract_user_text(d.get("content", ""))
+            if not text:
+                continue
+            turn_active = True
+            hc_m = HC_TAG_RE.match(text)
+            if hc_m:
+                items.append({
+                    "id": f"hc-{step}",
+                    "kind": "agent_report",
+                    "from": hc_m.group(1),
+                    "text": hc_m.group(2).strip(),
+                    "time": hhmm,
+                    "step": step,
+                })
+            else:
+                items.append({
+                    "id": f"user-{step}",
+                    "kind": "user",
+                    "text": text,
+                    "time": hhmm,
+                    "step": step,
+                })
+        elif typ == "PLANNER_RESPONSE" and src == "MODEL":
+            tcs = d.get("tool_calls") or []
+            content = (d.get("content") or "").strip()
+            for tc in tcs:
+                pending_tools.append({"step": step, "label": summarize_tool(tc), "time": hhmm})
+            if content:
+                flush_tools()
+                turn_active = (status != "DONE") or bool(tcs)
+                addrs = []
+                for m in AGENT_ADDR_RE.findall(content):
+                    if m not in addrs:
+                        addrs.append(m)
+                items.append({
+                    "id": f"asst-{step}",
+                    "kind": "assistant",
+                    "markdown": content,
+                    "time": hhmm,
+                    "step": step,
+                    "refs": addrs[:6],
+                })
+            elif tcs:
+                turn_active = True
+        elif typ == "GENERIC" and status == "RUNNING":
+            content = d.get("content") or ""
+            m_tid = re.search(r"task id:\s*([0-9a-f-]+)", content, re.I)
+            m_wait = re.search(r"hc wait[^\n]*?((?:[a-z][a-z0-9_-]*/)?t\d+)", content)
+            if m_tid:
+                active_tasks[m_tid.group(1)] = m_wait.group(1) if m_wait else "后台监听"
+
+    flush_tools()
+    if len(items) > limit:
+        items = items[-limit:]
+    return items, list(dict.fromkeys(active_tasks.values())), last_tokens, turn_active
+
+
+def main():
+    limit = 36
+    term_addr = "secretary"
+    i = 1
+    while i < len(sys.argv):
+        if sys.argv[i] == "--limit" and i + 1 < len(sys.argv):
+            try:
+                limit = int(sys.argv[i + 1])
+            except ValueError:
+                pass
+            i += 2
+        elif sys.argv[i] == "--terminal" and i + 1 < len(sys.argv):
+            term_addr = sys.argv[i + 1]
+            i += 2
+        else:
+            i += 1
+
+    cid, title = find_secretary_conv(term_addr)
+    if not cid:
+        print(json.dumps({
+            "ok": True,
+            "conversation_id": None,
+            "logs_dir": None,
+            "logs_exists": False,
+            "presence_dir": str(PRESENCE_DIR),
+            "title": "",
+            "messages": [],
+            "running_bg": [],
+            "tokens": None,
+            "turn_active": False,
+        }, ensure_ascii=False))
+        return
+    logs_dir, entries = load_entries(cid)
+    messages, running_bg, last_tokens, turn_active = build_messages(entries, limit=limit)
+    print(json.dumps({
+        "ok": True,
+        "conversation_id": cid,
+        "logs_dir": logs_dir,
+        "logs_exists": os.path.isdir(logs_dir),
+        "presence_dir": str(PRESENCE_DIR),
+        "title": title,
+        "messages": messages,
+        "running_bg": running_bg,
+        "tokens": last_tokens,
+        "turn_active": turn_active,
+    }, ensure_ascii=False))
+
+
+if __name__ == "__main__":
+    main()

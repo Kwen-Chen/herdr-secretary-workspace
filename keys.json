@@ -1,0 +1,12 @@
+{
+  "global": {
+    "cmd-shift-a": "mod.open:agent-mention",
+    "cmd-shift-s": "sec-sheet-tabs.secretary",
+    "cmd-shift-o": "mod.open:secretary-board"
+  },
+  "terminal": {
+    "#": "sec-sheet-tabs.hash",
+    "shift-3": "sec-sheet-tabs.hash",
+    "＃": "sec-sheet-tabs.hash"
+  }
+}

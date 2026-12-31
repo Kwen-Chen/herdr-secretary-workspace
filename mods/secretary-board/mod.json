@@ -1,0 +1,19 @@
+{
+  "place": "none",
+  "title": "秘书看板",
+  "overlay": {
+    "kind": "dialog",
+    "width": 740,
+    "height": 520
+  },
+  "palette": [
+    {
+      "title": "Secretary Board",
+      "command": "mod.open",
+      "args": {
+        "name": "secretary-board"
+      },
+      "words": "secretary board workflow dashboard agent 看板 秘书"
+    }
+  ]
+}
